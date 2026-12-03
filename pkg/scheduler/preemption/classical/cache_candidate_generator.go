@@ -17,6 +17,7 @@ limitations under the License.
 package classical
 
 import (
+	"iter"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -42,6 +43,7 @@ type cacheCandidateIterator struct {
 	segments     [numSegments][]*bucket
 	segmentIndex int
 	cmp          schdcache.CandidateOrderComparator
+	enabledAfs   bool
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
@@ -174,6 +176,7 @@ func newCacheCandidateIterator(
 			nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue,
 		},
 		cmp:                               cmp,
+		enabledAfs:                        enabledAfs,
 		frsNeedPreemption:                 frsNeedPreemption,
 		noCandidateFromOtherQueues:        noHierarchyCandidate && noRealCandidate(hierarchicalReclaimCtx, priorityClasses),
 		noCandidateForHierarchicalReclaim: noHierarchyCandidate,
@@ -200,6 +203,18 @@ func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
 // this simple scan is enough; if needed we may later heap or merge-sort the bucket
 // tops to lower the per-pop cost.
 func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool) (*workload.Info, preemptionVariant, bool) {
+	bestBucket, bestVariant, ok := c.peekFromSegment(buckets, borrow)
+	if !ok {
+		return nil, Never, false
+	}
+	wl := bestBucket.top()
+	bestBucket.advance()
+	return wl, bestVariant, true
+}
+
+// peekFromSegment returns the bucket whose head is the next valid candidate of
+// the segment, without consuming the candidate.
+func (c *cacheCandidateIterator) peekFromSegment(buckets []*bucket, borrow bool) (*bucket, preemptionVariant, bool) {
 	var bestBucket *bucket
 	var bestVariant preemptionVariant
 	for _, b := range buckets {
@@ -215,9 +230,51 @@ func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool)
 	if bestBucket == nil {
 		return nil, Never, false
 	}
-	wl := bestBucket.top()
-	bestBucket.advance()
-	return wl, bestVariant, true
+	return bestBucket, bestVariant, true
+}
+
+func (c *cacheCandidateIterator) Bands(borrow bool) iter.Seq[Band] {
+	return iterBands(c, c.hierarchicalReclaimCtx.Log, c.enabledAfs, borrow)
+}
+
+// save returns a function restoring the bucket cursors, and the segment index,
+// to the position they had when save was called.
+func (c *cacheCandidateIterator) save() func() {
+	savedSegment := c.segmentIndex
+	savedIdxs := make([][]int, numSegments)
+	for segment := savedSegment; segment < numSegments; segment++ {
+		idxs := make([]int, len(c.segments[segment]))
+		for i, b := range c.segments[segment] {
+			idxs[i] = b.idx
+		}
+		savedIdxs[segment] = idxs
+	}
+	return func() {
+		c.segmentIndex = savedSegment
+		for segment := savedSegment; segment < numSegments; segment++ {
+			for i, b := range c.segments[segment] {
+				b.idx = savedIdxs[segment][i]
+			}
+		}
+	}
+}
+
+// peek returns the next valid candidate, without consuming it.
+func (c *cacheCandidateIterator) peek(borrow bool) (bandMember, func(), bool) {
+	for c.segmentIndex < numSegments {
+		segment := c.segmentIndex
+		b, variant, ok := c.peekFromSegment(c.segments[segment], borrow)
+		if !ok {
+			c.segmentIndex++
+			continue
+		}
+		return bandMember{
+			wl:      b.top(),
+			reason:  variant.PreemptionReason(),
+			segment: segment,
+		}, b.advance, true
+	}
+	return bandMember{}, nil, false
 }
 
 // advanceToEligible skips candidates that cannot be returned in the current run
