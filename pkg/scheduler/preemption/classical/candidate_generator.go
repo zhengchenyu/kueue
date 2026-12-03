@@ -17,6 +17,7 @@ limitations under the License.
 package classical
 
 import (
+	"iter"
 	"slices"
 	"sort"
 	"time"
@@ -40,11 +41,19 @@ type CandidateIterator interface {
 	NoCandidateForHierarchicalReclaim() bool
 	Reset()
 	Next(borrow bool) (*workload.Info, string)
+	// Bands splits the candidates into bands, in the order in which Next
+	// returns them.
+	Bands(borrow bool) iter.Seq[Band]
 }
 
 type candidateIterator struct {
-	candidates                        []*candidateElem
-	runIndex                          int
+	// segments holds the candidates of each segment, in the order in which the
+	// iterator returns them.
+	segments     [numSegments][]*candidateElem
+	segmentIndex int
+	// idx is the position of the cursor in the current segment.
+	idx                               int
+	enabledAfs                        bool
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	snapshot                          *schdcache.Snapshot
 	noCandidateFromOtherQueues        bool
@@ -80,7 +89,8 @@ func WorkloadUsesResources(wl *workload.Info, frsNeedPreemption sets.Set[resourc
 	return false
 }
 
-// assume a prefix of the elements has condition WorkloadEvicted = true
+// splitEvicted splits a sorted group of candidates into its evicted prefix and
+// the rest.
 func splitEvicted(workloads []*candidateElem) ([]*candidateElem, []*candidateElem) {
 	firstFalse := sort.Search(len(workloads), func(i int) bool {
 		return !workload.IsEvicted(workloads[i].wl.Obj)
@@ -127,21 +137,18 @@ func newCandidateIterator(
 		return ordering(hierarchicalReclaimCtx.Log, enabledAfs, a.wl, b.wl, hierarchicalReclaimCtx.Cq.Name, clock.Now())
 	})
 
-	evictedHierarchicalReclaimCandidates, nonEvictedHierarchicalReclaimCandidates := splitEvicted(hierarchyCandidates)
-	evictedSTCandidates, nonEvictedSTCandidates := splitEvicted(priorityCandidates)
-	evictedSameQueueCandidates, nonEvictedSameQueueCandidates := splitEvicted(sameQueueCandidates)
-	allCandidates := make([]*candidateElem, 0, len(hierarchyCandidates)+len(priorityCandidates)+len(sameQueueCandidates))
-	allCandidates = append(allCandidates, evictedHierarchicalReclaimCandidates...)
-	allCandidates = append(allCandidates, evictedSTCandidates...)
-	allCandidates = append(allCandidates, evictedSameQueueCandidates...)
-	allCandidates = append(allCandidates, nonEvictedHierarchicalReclaimCandidates...)
-	allCandidates = append(allCandidates, nonEvictedSTCandidates...)
-	allCandidates = append(allCandidates, nonEvictedSameQueueCandidates...)
+	evictedHierarchy, nonEvictedHierarchy := splitEvicted(hierarchyCandidates)
+	evictedPriority, nonEvictedPriority := splitEvicted(priorityCandidates)
+	evictedSameQueue, nonEvictedSameQueue := splitEvicted(sameQueueCandidates)
+
 	return &candidateIterator{
-		runIndex:                          0,
+		segments: [numSegments][]*candidateElem{
+			evictedHierarchy, evictedPriority, evictedSameQueue,
+			nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue,
+		},
+		enabledAfs:                        enabledAfs,
 		frsNeedPreemption:                 frsNeedPreemption,
 		snapshot:                          snapshot,
-		candidates:                        allCandidates,
 		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
 		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
@@ -151,15 +158,48 @@ func newCandidateIterator(
 // Next allows to iterate over the ordered sequence of candidates, with the reason
 // for eviction returned together with a candidate.
 func (c *candidateIterator) Next(borrow bool) (*workload.Info, string) {
-	if c.runIndex >= len(c.candidates) {
+	member, advance, ok := c.peek(borrow)
+	if !ok {
 		return nil, ""
 	}
-	candidate := c.candidates[c.runIndex]
-	c.runIndex++
-	if !c.candidateIsValid(candidate, borrow) {
-		return c.Next(borrow)
+	advance()
+	return member.wl, member.reason
+}
+
+func (c *candidateIterator) Bands(borrow bool) iter.Seq[Band] {
+	return iterBands(c, c.hierarchicalReclaimCtx.Log, c.enabledAfs, borrow)
+}
+
+func (c *candidateIterator) save() func() {
+	segment, idx := c.segmentIndex, c.idx
+	return func() { c.segmentIndex, c.idx = segment, idx }
+}
+
+// peek returns the valid candidate at the cursor, without consuming it.
+func (c *candidateIterator) peek(borrow bool) (bandMember, func(), bool) {
+	for segment := c.segmentIndex; segment < numSegments; segment++ {
+		start := 0
+		if segment == c.segmentIndex {
+			start = c.idx
+		}
+		for idx := start; idx < len(c.segments[segment]); idx++ {
+			elem := c.segments[segment][idx]
+			if !c.candidateIsValid(elem, borrow) {
+				continue
+			}
+			cq := c.snapshot.ClusterQueue(elem.wl.ClusterQueue)
+			if _, inSnapshot := cq.Workloads[workload.Key(elem.wl.Obj)]; !inSnapshot {
+				continue
+			}
+			advance := func() { c.segmentIndex, c.idx = segment, idx+1 }
+			return bandMember{
+				wl:      elem.wl,
+				reason:  elem.preemptionVariant.PreemptionReason(),
+				segment: segment,
+			}, advance, true
+		}
 	}
-	return candidate.wl, candidate.preemptionVariant.PreemptionReason()
+	return bandMember{}, nil, false
 }
 
 // candidateIsValid checks if candidate is valid,
@@ -200,5 +240,5 @@ func isAnyNodeBelowAncestorWithinNominal(cq *schdcache.ClusterQueueSnapshot, anc
 // Reset moves the candidate iterator back to the starting position.
 // It is required to reset the iterator before each run.
 func (c *candidateIterator) Reset() {
-	c.runIndex = 0
+	c.segmentIndex, c.idx = 0, 0
 }
