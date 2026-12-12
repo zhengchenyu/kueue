@@ -17,7 +17,9 @@ limitations under the License.
 package classical
 
 import (
+	"context"
 	"iter"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -52,8 +54,12 @@ type candidateIterator struct {
 	segments     [numSegments][]*candidateElem
 	segmentIndex int
 	// idx is the position of the cursor in the current segment.
-	idx                               int
-	enabledAfs                        bool
+	idx        int
+	enabledAfs bool
+	// borrowSegments holds the order used by the borrowing pass when
+	// AdmissionFairSharing is enabled. A nil value means the borrowing pass uses
+	// the same segments.
+	borrowSegments                    *[numSegments][]*candidateElem
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	snapshot                          *schdcache.Snapshot
 	noCandidateFromOtherQueues        bool
@@ -104,6 +110,7 @@ func splitEvicted(workloads []*candidateElem) ([]*candidateElem, []*candidateEle
 // might be returned for both, but note that the candidates with borrowing are a subset of
 // candidates without borrowing.
 func NewCandidateIterator(
+	ctx context.Context,
 	hierarchicalReclaimCtx *HierarchicalPreemptionCtx,
 	enabledAfs bool,
 	frsNeedPreemption sets.Set[resources.FlavorResource],
@@ -112,7 +119,7 @@ func NewCandidateIterator(
 	ordering func(logr.Logger, bool, *workload.Info, *workload.Info, kueue.ClusterQueueReference, time.Time) int,
 ) CandidateIterator {
 	if features.Enabled(features.ClassicalPreemptionCandidateOrderCache) {
-		return newCacheCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot, clock, ordering)
+		return newCacheCandidateIterator(ctx, hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot, clock, ordering)
 	}
 	return newCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot, clock, ordering)
 }
@@ -125,21 +132,43 @@ func newCandidateIterator(
 	clock clock.Clock,
 	ordering func(logr.Logger, bool, *workload.Info, *workload.Info, kueue.ClusterQueueReference, time.Time) int,
 ) *candidateIterator {
+	// Use a single timestamp for all comparisons, like the cache-backed
+	// iterator does, so that quotaReservationTime is evaluated consistently.
+	now := clock.Now()
+	preemptorCQ := hierarchicalReclaimCtx.Cq.Name
+	cmp := func(a, b *candidateElem) int {
+		return ordering(hierarchicalReclaimCtx.Log, enabledAfs, a.wl, b.wl, preemptorCQ, now)
+	}
+	sortCandidates := func(candidates []*candidateElem) []*candidateElem {
+		return sortCandidateGroup(candidates, enabledAfs, cmp)
+	}
+
 	sameQueueCandidates := collectSameQueueCandidates(hierarchicalReclaimCtx)
 	hierarchyCandidates, priorityCandidates := collectCandidatesForHierarchicalReclaim(hierarchicalReclaimCtx)
-	slices.SortFunc(sameQueueCandidates, func(a, b *candidateElem) int {
-		return ordering(hierarchicalReclaimCtx.Log, enabledAfs, a.wl, b.wl, hierarchicalReclaimCtx.Cq.Name, clock.Now())
-	})
-	slices.SortFunc(priorityCandidates, func(a, b *candidateElem) int {
-		return ordering(hierarchicalReclaimCtx.Log, enabledAfs, a.wl, b.wl, hierarchicalReclaimCtx.Cq.Name, clock.Now())
-	})
-	slices.SortFunc(hierarchyCandidates, func(a, b *candidateElem) int {
-		return ordering(hierarchicalReclaimCtx.Log, enabledAfs, a.wl, b.wl, hierarchicalReclaimCtx.Cq.Name, clock.Now())
-	})
 
-	evictedHierarchy, nonEvictedHierarchy := splitEvicted(hierarchyCandidates)
-	evictedPriority, nonEvictedPriority := splitEvicted(priorityCandidates)
-	evictedSameQueue, nonEvictedSameQueue := splitEvicted(sameQueueCandidates)
+	evictedHierarchy, nonEvictedHierarchy := splitEvicted(sortCandidates(hierarchyCandidates))
+	evictedPriority, nonEvictedPriority := splitEvicted(sortCandidates(priorityCandidates))
+	evictedSameQueue, nonEvictedSameQueue := splitEvicted(sortCandidates(sameQueueCandidates))
+
+	var borrowSegments *[numSegments][]*candidateElem
+	if enabledAfs {
+		// Only priorityCandidates can be ReclaimWithoutBorrowing: same-CQ
+		// candidates are WithinCQ and hierarchy candidates are
+		// HierarchicalReclaim. The borrowing pass needs its own order, otherwise
+		// an ineligible candidate hides the next eligible candidate of its
+		// ClusterQueue in the per-ClusterQueue merge. Most cycles have no such
+		// candidate, so avoid building a second order unless one is present.
+		borrowPriorityCandidates := slices.DeleteFunc(slices.Clone(priorityCandidates), func(c *candidateElem) bool {
+			return c.preemptionVariant == ReclaimWithoutBorrowing
+		})
+		if len(borrowPriorityCandidates) != len(priorityCandidates) {
+			evictedBorrowPriority, nonEvictedBorrowPriority := splitEvicted(sortCandidates(borrowPriorityCandidates))
+			borrowSegments = &[numSegments][]*candidateElem{
+				evictedHierarchy, evictedBorrowPriority, evictedSameQueue,
+				nonEvictedHierarchy, nonEvictedBorrowPriority, nonEvictedSameQueue,
+			}
+		}
+	}
 
 	return &candidateIterator{
 		segments: [numSegments][]*candidateElem{
@@ -147,11 +176,53 @@ func newCandidateIterator(
 			nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue,
 		},
 		enabledAfs:                        enabledAfs,
+		borrowSegments:                    borrowSegments,
 		frsNeedPreemption:                 frsNeedPreemption,
 		snapshot:                          snapshot,
 		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
 		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
+	}
+}
+
+// sortCandidateGroup orders one group of candidates for a single iterator pass.
+// With AdmissionFairSharing the comparator is not transitive across
+// ClusterQueues, so the candidates are merged per ClusterQueue instead of being
+// sorted as one flat list. Otherwise a plain sort is enough.
+func sortCandidateGroup(candidates []*candidateElem, enabledAfs bool, cmp func(a, b *candidateElem) int) []*candidateElem {
+	if enabledAfs {
+		sortPerClusterQueue(candidates, cmp)
+		return candidates
+	}
+	slices.SortFunc(candidates, cmp)
+	return candidates
+}
+
+// sortPerClusterQueue orders candidates across ClusterQueues while keeping the
+// LocalQueue usage ordering within each of them. ClusterQueue names break ties
+// between heads, so the merge is independent of map iteration order.
+func sortPerClusterQueue(candidates []*candidateElem, cmp func(a, b *candidateElem) int) {
+	byCQ := make(map[kueue.ClusterQueueReference][]*candidateElem, len(candidates))
+	for _, candidate := range candidates {
+		byCQ[candidate.wl.ClusterQueue] = append(byCQ[candidate.wl.ClusterQueue], candidate)
+	}
+	queues := make([][]*candidateElem, 0, len(byCQ))
+	for _, cq := range slices.Sorted(maps.Keys(byCQ)) {
+		slices.SortFunc(byCQ[cq], cmp)
+		queues = append(queues, byCQ[cq])
+	}
+	for i := range candidates {
+		best := 0
+		for j := range queues {
+			if cmp(queues[j][0], queues[best][0]) < 0 {
+				best = j
+			}
+		}
+		candidates[i] = queues[best][0]
+		queues[best] = queues[best][1:]
+		if len(queues[best]) == 0 {
+			queues = slices.Delete(queues, best, best+1)
+		}
 	}
 }
 
@@ -177,13 +248,17 @@ func (c *candidateIterator) save() func() {
 
 // peek returns the valid candidate at the cursor, without consuming it.
 func (c *candidateIterator) peek(borrow bool) (bandMember, func(), bool) {
+	segments := &c.segments
+	if borrow && c.borrowSegments != nil {
+		segments = c.borrowSegments
+	}
 	for segment := c.segmentIndex; segment < numSegments; segment++ {
 		start := 0
 		if segment == c.segmentIndex {
 			start = c.idx
 		}
-		for idx := start; idx < len(c.segments[segment]); idx++ {
-			elem := c.segments[segment][idx]
+		for idx := start; idx < len(segments[segment]); idx++ {
+			elem := segments[segment][idx]
 			if !c.candidateIsValid(elem, borrow) {
 				continue
 			}

@@ -1664,9 +1664,8 @@ func TestWlReconcile(t *testing.T) {
 		},
 		"elastic scale-down updates remote workload in place and preserves worker preemption gates": {
 			featureGates: map[featuregate.Feature]bool{
-				features.ElasticJobsViaWorkloadSlices:     true,
-				features.MultiKueueOrchestratedPreemption: true,
-				features.WorkloadIdentifierAnnotations:    false,
+				features.ElasticJobsViaWorkloadSlices:  true,
+				features.WorkloadIdentifierAnnotations: false,
 			},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
@@ -1898,10 +1897,7 @@ func TestWlReconcile(t *testing.T) {
 			wantManagersJobs: []batchv1.Job{*baseJobManagedByKueueBuilder.DeepCopy()},
 		},
 		"priority change updates remote workload and preserves worker preemption gates": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-				features.WorkloadIdentifierAnnotations:    false,
-			},
+			featureGates: map[featuregate.Feature]bool{features.WorkloadIdentifierAnnotations: false},
 			reconcileFor: "wl1",
 			managersWorkloads: []kueue.Workload{
 				*baseWorkloadBuilder.Clone().
@@ -3919,9 +3915,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"creating remote workloads with preemption gates": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -3962,9 +3955,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"opening preemption gate for first workload requiring preemption": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4067,9 +4057,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"opening preemption gate for the second workload requiring preemption if timeout elapsed": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4156,9 +4143,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"not opening preemption gate for the second workload if timeout did not elapse": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4245,9 +4229,6 @@ func TestWlReconcile(t *testing.T) {
 			},
 		},
 		"not opening preemption gate for the second workload if timeout elapsed but it does not require preemption": {
-			featureGates: map[featuregate.Feature]bool{
-				features.MultiKueueOrchestratedPreemption: true,
-			},
 			reconcileFor: "wl1",
 
 			managersWorkloads: []kueue.Workload{
@@ -4684,9 +4665,11 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		resetErr         error
 		// worker1OnStatusUpdateError fails the status updates on worker1.
 		worker1OnStatusUpdateError error
+		worker1Disconnected        bool
 
-		wantResetKeys []types.NamespacedName
-		wantError     error
+		wantResetKeys    []types.NamespacedName
+		wantRequeueAfter time.Duration
+		wantError        error
 		// wantErrors lists errors that the returned error must all match.
 		wantErrors          []error
 		wantWorker1Workload bool
@@ -4723,6 +4706,7 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 		"wl with reservation admitted by a remote does not reset the local status": {
 			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			worker1Workloads:    []kueue.Workload{*admittedRemoteWorkload.DeepCopy()},
+			wantRequeueAfter:    defaultWorkerLostTimeout,
 			wantWorker1Workload: true,
 		},
 		"wl with a Ready admission check and no visible admitted remote does not reset the local status": {
@@ -4731,6 +4715,61 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "job1", "uid1").
 				ReserveQuotaAt(admission, now).
 				ClusterName("worker1").
+				Obj(),
+		},
+		"evicted wl with reservation resets the local status when every worker is available": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			wantResetKeys: []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+		},
+		"evicted wl with reservation does not reset the local status while a worker is unavailable": {
+			managersWorkload: *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).
+				Obj(),
+			worker1Disconnected: true,
+			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"wl with reservation that is not evicted yet does not reset the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).ClusterName("worker1").Obj(),
+			worker1Disconnected: true,
+		},
+		"wl without reservation resets the local status while a worker is unavailable": {
+			managersWorkload:    *baseWorkloadBuilder.Clone().Obj(),
+			worker1Disconnected: true,
+			wantResetKeys:       []types.NamespacedName{{Name: "job1", Namespace: TestNamespace}},
+			wantRequeueAfter:    defaultWorkerLostTimeout,
+		},
+		"elastic wl with reservation on the cluster of the slice it replaces does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				ClusterName("worker1").
+				Obj(),
+			wantWorker1Workload: true,
+		},
+		"evicted elastic wl with reservation does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
+				Obj(),
+		},
+		"evicted elastic wl with reservation is not deferred while a worker is unavailable": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				ReserveQuotaAt(admission, now).
+				Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadDeactivated}).
+				Obj(),
+			worker1Disconnected: true,
+		},
+		"elastic wl without reservation does not reset the local status": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true},
+			managersWorkload: *baseWorkloadBuilder.Clone().
+				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
 				Obj(),
 		},
 		"reset error for wl with reservation does not block the nomination and is returned": {
@@ -4747,7 +4786,6 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 			wantError:        resetErr,
 		},
 		"reset error for wl with reservation is returned with the error of opening the preemption gate of a remote": {
-			featureGates:               map[featuregate.Feature]bool{features.MultiKueueOrchestratedPreemption: true},
 			managersWorkload:           *baseWorkloadBuilder.Clone().ReserveQuotaAt(admission, now).Obj(),
 			worker1Workloads:           []kueue.Workload{*preemptionGatedRemoteWorkload.DeepCopy()},
 			worker1OnStatusUpdateError: errFake,
@@ -4801,7 +4839,9 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
 				}).
 				Build())
-			w1remoteClient.connState.markConnected()
+			if !tc.worker1Disconnected {
+				w1remoteClient.connState.markConnected()
+			}
 			cRec.remoteClients["worker1"] = w1remoteClient
 
 			helper, _ := admissioncheck.NewMultiKueueStoreHelper(managerClient)
@@ -4819,7 +4859,10 @@ func TestWlReconcileResetsLocalStatus(t *testing.T) {
 				WithClock(t, fakeClock),
 			)
 
-			_, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: "wl1", Namespace: TestNamespace})
+			gotResult, gotErr := reconciler.Reconcile(ctx, reconcile.Request{Name: "wl1", Namespace: TestNamespace})
+			if gotResult.RequeueAfter != tc.wantRequeueAfter {
+				t.Errorf("unexpected RequeueAfter, want %v, got %v", tc.wantRequeueAfter, gotResult.RequeueAfter)
+			}
 			if len(tc.wantErrors) > 0 {
 				for _, want := range tc.wantErrors {
 					if !errors.Is(gotErr, want) {

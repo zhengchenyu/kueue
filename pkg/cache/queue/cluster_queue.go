@@ -310,6 +310,7 @@ func newClusterQueueImpl(ctx context.Context, cl *metrics.CustomLabels, wo workl
 			inadmissible:          make(inadmissibleWorkloads),
 			inadmissibleTracker:   metrics.NewLabelValsTracker(),
 			pendingResourcesTotal: make(map[corev1.ResourceName]resources.Amount),
+			variantResources:      newVariantPendingResources(),
 			schedulingHashes:      newSchedulingHashCounts(),
 			variantParents:        newVariantParentCounts(),
 			inflight:              make(map[workload.Reference]*workload.Info),
@@ -795,7 +796,7 @@ func buildSnapshotSort(
 			var consumed, penalty queueafs.Usage
 			if afsUsageLedger != nil {
 				if entry, found := afsUsageLedger.Get(lqKey); found {
-					consumed = entry.Resources
+					consumed = entry.Usage
 					penalty = entry.PendingPenalty()
 				}
 			}
