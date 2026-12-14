@@ -50,19 +50,18 @@ func (c *fakeCursor) peek(bool) (bandMember, func(), bool) {
 }
 
 // member returns a bandMember for a workload of the given ClusterQueue, priority
-// and segment. A nil usage leaves the fair sharing usage unset.
-func member(t *testing.T, name, clusterQueue string, priority int32, usage *float64, segment int) bandMember {
+// and segment.
+func member(t *testing.T, name, clusterQueue string, priority int32, segment int) bandMember {
 	t.Helper()
 	info := candidateInfo(t, name, clusterQueue, priority)
-	info.LocalQueueFSUsage = usage
 	return bandMember{wl: info, reason: "test", segment: segment}
 }
 
 // collectBands walks the bands, reading every candidate of each band, and
 // returns their names.
-func collectBands(cursor segmentCursor, log logr.Logger, afs, borrow bool) [][]string {
+func collectBands(cursor segmentCursor, log logr.Logger, borrow bool) [][]string {
 	var bands [][]string
-	for band := range iterBands(cursor, log, afs, borrow) {
+	for band := range iterBands(cursor, log, borrow) {
 		var names []string
 		for wl, _ := range band.Candidates {
 			names = append(names, wl.Obj.Name)
@@ -77,7 +76,6 @@ func TestIterBands(t *testing.T) {
 
 	cases := map[string]struct {
 		members []bandMember
-		afs     bool
 		want    [][]string
 	}{
 		"no candidates": {
@@ -86,84 +84,50 @@ func TestIterBands(t *testing.T) {
 		},
 		"candidates that match stay in one band": {
 			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, nil, 0),
-				member(t, "b", preemptorCQName, 1, nil, 0),
-				member(t, "c", preemptorCQName, 1, nil, 0),
+				member(t, "a", preemptorCQName, 1, 0),
+				member(t, "b", preemptorCQName, 1, 0),
+				member(t, "c", preemptorCQName, 1, 0),
 			},
 			want: [][]string{{"a", "b", "c"}},
 		},
 		"a segment change starts a new band": {
 			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, nil, 0),
-				member(t, "b", preemptorCQName, 1, nil, 1),
-				member(t, "c", preemptorCQName, 1, nil, 1),
+				member(t, "a", preemptorCQName, 1, 0),
+				member(t, "b", preemptorCQName, 1, 1),
+				member(t, "c", preemptorCQName, 1, 1),
 			},
 			want: [][]string{{"a"}, {"b", "c"}},
 		},
 		"a priority change starts a new band": {
 			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, nil, 0),
-				member(t, "b", preemptorCQName, 2, nil, 0),
-				member(t, "c", preemptorCQName, 1, nil, 0),
+				member(t, "a", preemptorCQName, 1, 0),
+				member(t, "b", preemptorCQName, 2, 0),
+				member(t, "c", preemptorCQName, 1, 0),
 			},
 			want: [][]string{{"a"}, {"b"}, {"c"}},
 		},
 		"a segment change and a priority change start a new band": {
 			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, nil, 0),
-				member(t, "b", preemptorCQName, 1, nil, 0),
-				member(t, "c", preemptorCQName, 1, nil, 3),
-				member(t, "d", preemptorCQName, 2, nil, 3),
+				member(t, "a", preemptorCQName, 1, 0),
+				member(t, "b", preemptorCQName, 1, 0),
+				member(t, "c", preemptorCQName, 1, 3),
+				member(t, "d", preemptorCQName, 2, 3),
 			},
 			want: [][]string{{"a", "b"}, {"c"}, {"d"}},
 		},
-		"without fair sharing the usage tiers do not split a band": {
+		"the ClusterQueue does not split a band": {
 			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, new(0.1), 0),
-				member(t, "b", preemptorCQName, 1, new(0.9), 0),
+				member(t, "a", preemptorCQName, 1, 0),
+				member(t, "b", otherCQName, 1, 0),
+				member(t, "c", preemptorCQName, 1, 0),
 			},
-			afs:  false,
-			want: [][]string{{"a", "b"}},
-		},
-		"with fair sharing a usage change of the same ClusterQueue starts a new band": {
-			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, new(0.1), 0),
-				member(t, "b", preemptorCQName, 1, new(0.9), 0),
-			},
-			afs:  true,
-			want: [][]string{{"a"}, {"b"}},
-		},
-		"with fair sharing a band keeps the usage tier of every ClusterQueue": {
-			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, new(0.1), 0),
-				member(t, "b", otherCQName, 1, new(0.5), 0),
-				member(t, "c", preemptorCQName, 1, new(0.1), 0),
-			},
-			afs:  true,
 			want: [][]string{{"a", "b", "c"}},
-		},
-		"with fair sharing a ClusterQueue with a second usage tier starts a new band": {
-			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, new(0.1), 0),
-				member(t, "b", otherCQName, 1, new(0.5), 0),
-				member(t, "c", otherCQName, 1, new(0.6), 0),
-			},
-			afs:  true,
-			want: [][]string{{"a", "b"}, {"c"}},
-		},
-		"with fair sharing a candidate without usage does not set the tier of its ClusterQueue": {
-			members: []bandMember{
-				member(t, "a", preemptorCQName, 1, nil, 0),
-				member(t, "b", preemptorCQName, 1, new(0.3), 0),
-			},
-			afs:  true,
-			want: [][]string{{"a", "b"}},
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := collectBands(&fakeCursor{members: tc.members}, log, tc.afs, false)
+			got := collectBands(&fakeCursor{members: tc.members}, log, false)
 			if !slices.EqualFunc(got, tc.want, slices.Equal) {
 				t.Errorf("bands = %v, want %v", got, tc.want)
 			}
@@ -176,10 +140,10 @@ func TestIterBandsWalk(t *testing.T) {
 
 	// Two bands: [a, b] and [c, d].
 	members := []bandMember{
-		member(t, "a", preemptorCQName, 1, nil, 0),
-		member(t, "b", preemptorCQName, 1, nil, 0),
-		member(t, "c", preemptorCQName, 2, nil, 0),
-		member(t, "d", preemptorCQName, 2, nil, 0),
+		member(t, "a", preemptorCQName, 1, 0),
+		member(t, "b", preemptorCQName, 1, 0),
+		member(t, "c", preemptorCQName, 2, 0),
+		member(t, "d", preemptorCQName, 2, 0),
 	}
 	names := func(band Band) []string {
 		var names []string
@@ -190,7 +154,7 @@ func TestIterBandsWalk(t *testing.T) {
 	}
 
 	t.Run("Candidates restarts at the head of the band on every walk", func(t *testing.T) {
-		for band := range iterBands(&fakeCursor{members: members}, log, false, false) {
+		for band := range iterBands(&fakeCursor{members: members}, log, false) {
 			if got, want := names(band), []string{"a", "b"}; !slices.Equal(got, want) {
 				t.Fatalf("first walk of first band = %v, want %v", got, want)
 			}
@@ -204,7 +168,7 @@ func TestIterBandsWalk(t *testing.T) {
 
 	t.Run("a band walked only in part leaves its remainder to the next band", func(t *testing.T) {
 		var got [][]string
-		for band := range iterBands(&fakeCursor{members: members}, log, false, false) {
+		for band := range iterBands(&fakeCursor{members: members}, log, false) {
 			// Take the head of the band only. The outer iterator consumes the rest
 			// of the band before returning the next one.
 			head := ""
@@ -222,7 +186,7 @@ func TestIterBandsWalk(t *testing.T) {
 
 	t.Run("the iterator stops when the consumer stops", func(t *testing.T) {
 		count := 0
-		for range iterBands(&fakeCursor{members: members}, log, false, false) {
+		for range iterBands(&fakeCursor{members: members}, log, false) {
 			count++
 			break
 		}
@@ -286,7 +250,7 @@ func TestCacheIteratorBands(t *testing.T) {
 			// The bands must come out in the order of Next and cover every
 			// candidate.
 			var flat []string
-			for _, band := range collectBands(it, it.hierarchicalReclaimCtx.Log, false, false) {
+			for _, band := range collectBands(it, it.hierarchicalReclaimCtx.Log, false) {
 				flat = append(flat, band...)
 			}
 			it.Reset()
@@ -294,7 +258,7 @@ func TestCacheIteratorBands(t *testing.T) {
 				t.Errorf("banded candidates = %v, want the Next order %v", flat, got)
 			}
 			it.Reset()
-			if got := collectBands(it, it.hierarchicalReclaimCtx.Log, false, false); !slices.EqualFunc(got, tc.want, slices.Equal) {
+			if got := collectBands(it, it.hierarchicalReclaimCtx.Log, false); !slices.EqualFunc(got, tc.want, slices.Equal) {
 				t.Errorf("bands = %v, want %v", got, tc.want)
 			}
 		})

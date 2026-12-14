@@ -21,7 +21,6 @@ import (
 
 	"github.com/go-logr/logr"
 
-	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
@@ -53,54 +52,35 @@ type segmentCursor interface {
 	// save returns a function restoring the position the cursor had when save
 	// was called.
 	save() func()
-	// peek returns the candidate at the cursor, without consuming it.
-	peek(borrow bool) (member bandMember, advance func(), ok bool)
+	// peek returns the candidate at the cursor together with the function that
+	// consumes it. Candidates that cannot be returned are skipped.
+	peek(borrow bool) (bandMember, func(), bool)
 }
 
 // bandMatcher decides which candidates belong to the band whose head it was
 // built from.
 type bandMatcher struct {
 	log     logr.Logger
-	enabled bool
 	segment int
 	// priority is the effective priority of the band head.
 	priority int64
-	// usageTierByCQ is the LocalQueue fair sharing usage tier of each
-	// ClusterQueue in the band, when AdmissionFairSharing is enabled.
-	usageTierByCQ map[kueue.ClusterQueueReference]float64
 }
 
-func newBandMatcher(log logr.Logger, enabledAfs bool, first bandMember) *bandMatcher {
-	return &bandMatcher{
+func newBandMatcher(log logr.Logger, first bandMember) bandMatcher {
+	return bandMatcher{
 		log:      log,
-		enabled:  enabledAfs,
 		segment:  first.segment,
 		priority: priority.EffectivePriority(log, first.wl.Obj),
 	}
 }
 
-// admit reports whether m belongs to the band, and remembers its ClusterQueue
-// usage tier if so.
-func (b *bandMatcher) admit(m bandMember) bool {
-	if m.segment != b.segment || priority.EffectivePriority(b.log, m.wl.Obj) != b.priority {
-		return false
-	}
-	if b.enabled && m.wl.LocalQueueFSUsage != nil {
-		usage := *m.wl.LocalQueueFSUsage
-		if seen, found := b.usageTierByCQ[m.wl.ClusterQueue]; found {
-			return seen == usage
-		}
-		if b.usageTierByCQ == nil {
-			b.usageTierByCQ = make(map[kueue.ClusterQueueReference]float64)
-		}
-		b.usageTierByCQ[m.wl.ClusterQueue] = usage
-	}
-	return true
+func (b bandMatcher) admit(m bandMember) bool {
+	return m.segment == b.segment && priority.EffectivePriority(b.log, m.wl.Obj) == b.priority
 }
 
 // iterBands splits the candidates of the cursor into bands, in the order in
 // which the cursor returns them.
-func iterBands(cursor segmentCursor, log logr.Logger, enabledAfs bool, borrow bool) iter.Seq[Band] {
+func iterBands(cursor segmentCursor, log logr.Logger, borrow bool) iter.Seq[Band] {
 	return func(yield func(Band) bool) {
 		cursor.Reset()
 		for {
@@ -109,7 +89,7 @@ func iterBands(cursor segmentCursor, log logr.Logger, enabledAfs bool, borrow bo
 				return
 			}
 			restoreBandStart := cursor.save()
-			matcher := newBandMatcher(log, enabledAfs, head)
+			matcher := newBandMatcher(log, head)
 			walk := func(yieldCandidate func(*workload.Info, string) bool) {
 				for {
 					m, advance, ok := cursor.peek(borrow)
@@ -125,7 +105,6 @@ func iterBands(cursor segmentCursor, log logr.Logger, enabledAfs bool, borrow bo
 			band := Band{
 				Candidates: func(yieldCandidate func(*workload.Info, string) bool) {
 					restoreBandStart()
-					matcher = newBandMatcher(log, enabledAfs, head)
 					walk(yieldCandidate)
 				},
 			}

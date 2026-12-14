@@ -54,8 +54,7 @@ type candidateIterator struct {
 	segments     [numSegments][]*candidateElem
 	segmentIndex int
 	// idx is the position of the cursor in the current segment.
-	idx        int
-	enabledAfs bool
+	idx int
 	// borrowSegments holds the order used by the borrowing pass when
 	// AdmissionFairSharing is enabled. A nil value means the borrowing pass uses
 	// the same segments.
@@ -175,7 +174,6 @@ func newCandidateIterator(
 			evictedHierarchy, evictedPriority, evictedSameQueue,
 			nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue,
 		},
-		enabledAfs:                        enabledAfs,
 		borrowSegments:                    borrowSegments,
 		frsNeedPreemption:                 frsNeedPreemption,
 		snapshot:                          snapshot,
@@ -238,7 +236,7 @@ func (c *candidateIterator) Next(borrow bool) (*workload.Info, string) {
 }
 
 func (c *candidateIterator) Bands(borrow bool) iter.Seq[Band] {
-	return iterBands(c, c.hierarchicalReclaimCtx.Log, c.enabledAfs, borrow)
+	return iterBands(c, c.hierarchicalReclaimCtx.Log, borrow)
 }
 
 func (c *candidateIterator) save() func() {

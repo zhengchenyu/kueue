@@ -28,6 +28,7 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/resources"
+	utilheap "sigs.k8s.io/kueue/pkg/util/heap"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
@@ -43,8 +44,16 @@ type cacheCandidateIterator struct {
 	// segment's output is the ordered merge of its buckets.
 	segments     [numSegments][]*bucket
 	segmentIndex int
+	segmentHeap  *utilheap.Heap[bucket, int]
 	cmp          schdcache.CandidateOrderComparator
-	enabledAfs   bool
+	// head is the candidate returned by the last peek and not yet consumed by
+	// advance. Its bucket is out of the heap until advance puts it back.
+	head       *bandMember
+	headBucket *bucket
+	// pending is the last returned bucket, whose next eligible head must be
+	// found after the caller has updated the snapshot. Callers remove yielded
+	// workloads; quota changes in other buckets are checked when they are popped.
+	pending *bucket
 
 	frsNeedPreemption                 sets.Set[resources.FlavorResource]
 	noCandidateFromOtherQueues        bool
@@ -73,6 +82,13 @@ type bucket struct {
 	hasHierarchicalAdvantage bool
 	sortedWorkloads          []*workload.Info
 	idx                      int
+	// heapOrder is the bucket's position in its segment. It keys the bucket in
+	// segmentHeap and breaks ties between equal heads.
+	heapOrder int
+}
+
+func bucketHeapOrder(b *bucket) int {
+	return b.heapOrder
 }
 
 func (b *bucket) empty() bool {
@@ -178,7 +194,6 @@ func newCacheCandidateIterator(
 			nonEvictedHierarchy, nonEvictedPriority, nonEvictedSameQueue,
 		},
 		cmp:                               cmp,
-		enabledAfs:                        enabledAfs,
 		frsNeedPreemption:                 frsNeedPreemption,
 		noCandidateFromOtherQueues:        noHierarchyCandidate && noRealCandidate(hierarchicalReclaimCtx, priorityClasses),
 		noCandidateForHierarchicalReclaim: noHierarchyCandidate,
@@ -187,96 +202,110 @@ func newCacheCandidateIterator(
 }
 
 func (c *cacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
-	for c.segmentIndex < numSegments {
-		if wl, variant, ok := c.nextFromSegment(c.segments[c.segmentIndex], borrow); ok {
-			return wl, variant.PreemptionReason()
-		}
-		c.segmentIndex++
-	}
-	return nil, ""
-}
-
-// nextFromSegment returns the next valid candidate from a single segment, merging
-// the segment's per-CQ buckets on the fly. It selects the current minimum bucket
-// head by CandidatesOrdering, scanning the buckets on each pop.
-//
-// TODO: each pop costs O(K), where K is the number of candidate ClusterQueues, so
-// merging a segment is O(K×L) over its L candidates. Candidates are usually few, so
-// this simple scan is enough; if needed we may later heap or merge-sort the bucket
-// tops to lower the per-pop cost.
-func (c *cacheCandidateIterator) nextFromSegment(buckets []*bucket, borrow bool) (*workload.Info, preemptionVariant, bool) {
-	bestBucket, bestVariant, ok := c.peekFromSegment(buckets, borrow)
+	member, advance, ok := c.peek(borrow)
 	if !ok {
-		return nil, Never, false
+		return nil, ""
 	}
-	wl := bestBucket.top()
-	bestBucket.advance()
-	return wl, bestVariant, true
+	advance()
+	return member.wl, member.reason
 }
 
-// peekFromSegment returns the bucket whose head is the next valid candidate of
-// the segment, without consuming the candidate.
-func (c *cacheCandidateIterator) peekFromSegment(buckets []*bucket, borrow bool) (*bucket, preemptionVariant, bool) {
-	var bestBucket *bucket
-	var bestVariant preemptionVariant
-	for _, b := range buckets {
+func (c *cacheCandidateIterator) Bands(borrow bool) iter.Seq[Band] {
+	return iterBands(c, c.hierarchicalReclaimCtx.Log, borrow)
+}
+
+// lessBuckets orders buckets by their heads, and keeps the segment order of
+// buckets whose heads compare equal.
+func (c *cacheCandidateIterator) lessBuckets(a, b *bucket) bool {
+	if cmp := c.cmp(a.top(), b.top()); cmp != 0 {
+		return cmp < 0
+	}
+	return a.heapOrder < b.heapOrder
+}
+
+// refreshPending re-inserts the bucket that returned the previous candidate,
+// keyed by its next eligible head. The caller updates the snapshot between two
+// candidates, so the bucket must not be re-pushed before the following peek.
+func (c *cacheCandidateIterator) refreshPending(borrow bool) {
+	pending := c.pending
+	if pending == nil {
+		return
+	}
+	c.pending = nil
+	if _, ok := c.advanceToEligible(pending, borrow); ok {
+		c.segmentHeap.PushOrUpdate(pending)
+	}
+}
+
+// peek returns the candidate at the cursor together with the function that
+// consumes it. Candidates that cannot be returned are skipped, including those
+// of exhausted segments.
+func (c *cacheCandidateIterator) peek(borrow bool) (bandMember, func(), bool) {
+	if c.head != nil {
+		return *c.head, c.advance, true
+	}
+	c.refreshPending(borrow)
+	for c.segmentIndex < numSegments {
+		if len(c.segments[c.segmentIndex]) == 0 {
+			c.segmentIndex++
+			c.segmentHeap = nil
+			continue
+		}
+		if c.segmentHeap == nil {
+			c.initSegmentHeap(borrow)
+		}
+		if c.segmentHeap.Len() == 0 {
+			c.segmentIndex++
+			c.segmentHeap = nil
+			continue
+		}
+		b := c.segmentHeap.Pop()
 		variant, ok := c.advanceToEligible(b, borrow)
 		if !ok {
 			continue
 		}
-		if bestBucket == nil || c.cmp(b.top(), bestBucket.top()) < 0 {
-			bestBucket = b
-			bestVariant = variant
-		}
-	}
-	if bestBucket == nil {
-		return nil, Never, false
-	}
-	return bestBucket, bestVariant, true
-}
-
-func (c *cacheCandidateIterator) Bands(borrow bool) iter.Seq[Band] {
-	return iterBands(c, c.hierarchicalReclaimCtx.Log, c.enabledAfs, borrow)
-}
-
-// save returns a function restoring the bucket cursors, and the segment index,
-// to the position they had when save was called.
-func (c *cacheCandidateIterator) save() func() {
-	savedSegment := c.segmentIndex
-	savedIdxs := make([][]int, numSegments)
-	for segment := savedSegment; segment < numSegments; segment++ {
-		idxs := make([]int, len(c.segments[segment]))
-		for i, b := range c.segments[segment] {
-			idxs[i] = b.idx
-		}
-		savedIdxs[segment] = idxs
-	}
-	return func() {
-		c.segmentIndex = savedSegment
-		for segment := savedSegment; segment < numSegments; segment++ {
-			for i, b := range c.segments[segment] {
-				b.idx = savedIdxs[segment][i]
-			}
-		}
-	}
-}
-
-// peek returns the next valid candidate, without consuming it.
-func (c *cacheCandidateIterator) peek(borrow bool) (bandMember, func(), bool) {
-	for c.segmentIndex < numSegments {
-		segment := c.segmentIndex
-		b, variant, ok := c.peekFromSegment(c.segments[segment], borrow)
-		if !ok {
-			c.segmentIndex++
+		// A bucket's head can change while earlier preemptions update the
+		// snapshot. Reinsert it when its new head is no longer the minimum.
+		if min := c.segmentHeap.Peek(); min != nil && c.lessBuckets(min, b) {
+			c.segmentHeap.PushOrUpdate(b)
 			continue
 		}
-		return bandMember{
+		c.head = &bandMember{
 			wl:      b.top(),
 			reason:  variant.PreemptionReason(),
-			segment: segment,
-		}, b.advance, true
+			segment: c.segmentIndex,
+		}
+		c.headBucket = b
+		return *c.head, c.advance, true
 	}
 	return bandMember{}, nil, false
+}
+
+// advance consumes the candidate returned by the last peek.
+func (c *cacheCandidateIterator) advance() {
+	b := c.headBucket
+	if b == nil {
+		return
+	}
+	c.head = nil
+	c.headBucket = nil
+	b.advance()
+	if !b.empty() {
+		// The bucket is keyed by its next eligible head on the following peek.
+		// With AFS, the ordering is not transitive across ClusterQueues, so
+		// keying the bucket by an ineligible head could misplace it.
+		c.pending = b
+	}
+}
+
+func (c *cacheCandidateIterator) initSegmentHeap(borrow bool) {
+	c.segmentHeap = utilheap.New(bucketHeapOrder, c.lessBuckets)
+	for i, b := range c.segments[c.segmentIndex] {
+		b.heapOrder = i
+		if _, ok := c.advanceToEligible(b, borrow); ok {
+			c.segmentHeap.PushOrUpdate(b)
+		}
+	}
 }
 
 // advanceToEligible skips candidates that cannot be returned in the current run
@@ -308,8 +337,49 @@ func (c *cacheCandidateIterator) advanceToEligible(b *bucket, borrow bool) (pree
 	return Never, false
 }
 
+// save returns a function restoring the cursor to the position it had when save
+// was called, including the heap contents and the candidate not yet consumed by
+// advance.
+func (c *cacheCandidateIterator) save() func() {
+	savedSegment := c.segmentIndex
+	savedIdxs := make([][]int, numSegments)
+	for segment := savedSegment; segment < numSegments; segment++ {
+		idxs := make([]int, len(c.segments[segment]))
+		for i, b := range c.segments[segment] {
+			idxs[i] = b.idx
+		}
+		savedIdxs[segment] = idxs
+	}
+	savedHead, savedHeadBucket := c.head, c.headBucket
+	savedPending := c.pending
+	var savedHeap []*bucket
+	if c.segmentHeap != nil {
+		savedHeap = c.segmentHeap.List()
+	}
+	return func() {
+		c.segmentIndex = savedSegment
+		c.pending = savedPending
+		c.head, c.headBucket = savedHead, savedHeadBucket
+		for segment := savedSegment; segment < numSegments; segment++ {
+			for i, b := range c.segments[segment] {
+				b.idx = savedIdxs[segment][i]
+			}
+		}
+		c.segmentHeap = nil
+		if savedHeap != nil {
+			c.segmentHeap = utilheap.New(bucketHeapOrder, c.lessBuckets)
+			for _, b := range savedHeap {
+				c.segmentHeap.PushOrUpdate(b)
+			}
+		}
+	}
+}
+
 func (c *cacheCandidateIterator) Reset() {
 	c.segmentIndex = 0
+	c.segmentHeap = nil
+	c.pending = nil
+	c.head, c.headBucket = nil, nil
 	for _, seg := range c.segments {
 		for _, b := range seg {
 			b.reset()

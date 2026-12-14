@@ -111,21 +111,36 @@ func BenchmarkCacheCandidateIteratorDrain(b *testing.B) {
 		"clusterQueues=100/candidatesPerCQ=10": {clusterQueues: 100, candidatesPerCQ: 10},
 	} {
 		b.Run(name, func(b *testing.B) {
-			it := benchmarkCacheCandidateIterator(b, tc.clusterQueues, tc.candidatesPerCQ)
-			candidates := tc.clusterQueues * tc.candidatesPerCQ
+			for name, newIterator := range map[string]func(*testing.B, int, int) CandidateIterator{
+				"linear": newBenchmarkLinearCacheCandidateIterator,
+				"heap":   newBenchmarkHeapCacheCandidateIterator,
+			} {
+				b.Run(name, func(b *testing.B) {
+					it := newIterator(b, tc.clusterQueues, tc.candidatesPerCQ)
+					candidates := tc.clusterQueues * tc.candidatesPerCQ
 
-			b.ReportAllocs()
-			for b.Loop() {
-				it.Reset()
-				for range candidates {
-					if wl, _ := it.Next(false); wl == nil {
-						b.Fatal("iterator exhausted before all candidates were returned")
+					b.ReportAllocs()
+					for b.Loop() {
+						it.Reset()
+						for range candidates {
+							if wl, _ := it.Next(false); wl == nil {
+								b.Fatal("iterator exhausted before all candidates were returned")
+							}
+						}
 					}
-				}
+					b.ReportMetric(float64(candidates), "candidates/op")
+				})
 			}
-			b.ReportMetric(float64(candidates), "candidates/op")
 		})
 	}
+}
+
+func newBenchmarkHeapCacheCandidateIterator(b *testing.B, clusterQueues, candidatesPerCQ int) CandidateIterator {
+	return benchmarkCacheCandidateIterator(b, clusterQueues, candidatesPerCQ)
+}
+
+func newBenchmarkLinearCacheCandidateIterator(b *testing.B, clusterQueues, candidatesPerCQ int) CandidateIterator {
+	return &linearCacheCandidateIterator{cacheCandidateIterator: benchmarkCacheCandidateIterator(b, clusterQueues, candidatesPerCQ)}
 }
 
 func benchmarkCacheCandidateIterator(b *testing.B, clusterQueues, candidatesPerCQ int) *cacheCandidateIterator {
@@ -148,7 +163,8 @@ func benchmarkCacheCandidateIterator(b *testing.B, clusterQueues, candidatesPerC
 }
 
 // linearCacheCandidateIterator is the pre-heap implementation, kept in test
-// code as a benchmark baseline for the heap-backed production iterator.
+// code as a differential baseline and a benchmark baseline for the heap-backed
+// production iterator.
 type linearCacheCandidateIterator struct{ *cacheCandidateIterator }
 
 func (c *linearCacheCandidateIterator) Next(borrow bool) (*workload.Info, string) {
